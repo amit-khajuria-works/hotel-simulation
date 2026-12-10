@@ -1,5 +1,5 @@
 const { sleep } = require('./api');
-const { vacant, guestRoom, suitable, chooseRoom, isTrue } = require('./rooms');
+const { vacant, guestRoom, fitsGuest, stepFree, suitable, chooseRoom, isTrue } = require('./rooms');
 const { classify } = require('./messages');
 
 function minutes(time) {
@@ -74,6 +74,7 @@ class HotelBot {
         this.notices = [];
         this.inspections = [];
         this.waitingLogs = new Map();
+        this.assignmentChecks = new Map();
         this.lastReportAttempt = 0;
         this.lastAttemptHour = null;
         this.manualBlocks = new Set();
@@ -95,7 +96,9 @@ class HotelBot {
         const booking = this.bookings.get(key) || { booking_id: fields.booking_id };
         const changed = this.eventFields.get(key) || new Set();
         for (const [field, value] of Object.entries(fields)) {
-            if (event || !changed.has(field)) booking[field] = value;
+            // A report can reveal an arrival missed by the event feed.
+            const reportedArrival = field === 'status' && String(booking.status).toLowerCase() === 'booked' && isWaiting(fields);
+            if (event || !changed.has(field) || reportedArrival) booking[field] = value;
             if (event) changed.add(field);
         }
         this.bookings.set(key, booking);
@@ -149,7 +152,7 @@ class HotelBot {
                 const booking = this.updateBooking({ ...bookingFields(data), booking_id: id, status: 'arrived' }, true);
                 if (booking) {
                     booking.arrivedAt = at;
-                    this.log(`Arrival: ${booking.guest?.name ?? booking.guest ?? id} (${id}) event=${event.event_id} arrived=${event.occurred_at}`);
+                    this.log(`Arrival: ${booking.guest?.name ?? booking.guest ?? id} (${id}) event=${event.event_id} after=${this.cursor} arrived=${event.occurred_at}`);
                 }
                 break;
             }
@@ -173,6 +176,7 @@ class HotelBot {
                 break;
             }
             case 'cleaning.finished':
+                this.log(`Cleaner finished room ${data.room} at ${event.occurred_at ?? this.api.time}`);
                 this.dirtySince.delete(Number(data.room));
                 break;
             case 'repair.finished': {
@@ -208,6 +212,13 @@ class HotelBot {
             if (vacant(room) && !isTrue(room.clean) && !this.dirtySince.has(room.room)) this.dirtySince.set(room.room, this.now());
             if (isTrue(room.clean)) this.dirtySince.delete(room.room);
         }
+        for (const [id, target] of this.assignmentChecks) {
+            const actual = guestRoom(this.getBooking(id), this.rooms);
+            const room = this.rooms.find(r => r.room === target);
+            const state = !room ? 'missing' : vacant(room) ? 'vacant' : 'occupied';
+            this.log(`Assignment check (${id}): target=${target} ${state}, guest room=${actual?.room ?? 'unconfirmed'}`);
+        }
+        this.assignmentChecks.clear();
         for (const booking of this.bookings.values()) {
             if (/cancel|checked.?out|left|depart|no.?show/.test(String(booking.status))) continue;
             const room = guestRoom(booking, this.rooms);
@@ -220,6 +231,8 @@ class HotelBot {
     async assign(booking, room) {
         if (!booking || !room || !suitable(booking, room, this.blocked, this.repairRooms())) throw new Error('Room is not suitable or available');
         const oldRoom = guestRoom(booking, this.rooms);
+        this.assignmentChecks.set(booking.booking_id, room.room);
+        this.log(`POST /assign (${booking.booking_id}) room=${room.room} booked=${booking.room_type} step_free=${stepFree(booking)} comment=${JSON.stringify(booking.comment ?? '')}`);
         await this.api.post('/assign', { booking_id: booking.booking_id, room: room.room });
         if (oldRoom) {
             oldRoom.occupied_by = null;
@@ -263,8 +276,16 @@ class HotelBot {
             }
             const room = chooseRoom(booking, this.rooms, [...this.bookings.values()], this.blocked, this.repairRooms(), this.now());
             if (!room) {
-                const freeDirty = this.rooms.filter(r => suitable(booking, { ...r, clean: true, cleaner_inside: false }, this.blocked, this.repairRooms())).length;
-                this.logWaiting(booking, `no suitable clean vacant ${booking.room_type} or larger room; ${freeDirty} suitable vacant rooms awaiting cleaning; step_free=${booking.step_free ?? false}, comment=${JSON.stringify(booking.comment ?? '')}, blocked=[${[...this.blocked]}], repair=[${[...this.repairs.keys()]}]`);
+                const candidates = this.rooms.filter(r => fitsGuest(booking, r)).map(r => {
+                    const reasons = [];
+                    if (!vacant(r)) reasons.push('occupied');
+                    if (!isTrue(r.clean)) reasons.push('dirty');
+                    if (isTrue(r.cleaner_inside)) reasons.push('cleaning');
+                    if (this.blocked.has(r.room)) reasons.push('blocked');
+                    if (this.repairs.has(r.room)) reasons.push('repair');
+                    return `${r.room}=${reasons.join('+')}`;
+                });
+                this.logWaiting(booking, `booked=${booking.room_type} step_free=${stepFree(booking)} comment=${JSON.stringify(booking.comment ?? '')}; matching rooms: ${candidates.join(', ') || 'none'}`);
                 continue;
             }
             try {
@@ -363,23 +384,32 @@ class HotelBot {
                 room = chooseRoom(booking, candidates, bookings, this.blocked, repairs, now);
                 if (room) {
                     const arrival = booking.arrivedAt ?? minutes(booking.arrival_time) ?? now;
-                    needed.set(room.room, 300 + Math.max(0, 120 - (arrival - now)));
+                    needed.set(room.room, { arrival, id: booking.booking_id });
                 }
             }
             if (room) planned.add(room.room);
         }
+        // A cleaner needs 30 minutes. Handle inspection work first, then rooms due
+        // within one cleaning cycle, before using age to break ordinary ties.
+        const urgency = room => {
+            if (this.inspectionRoom(room.room)) return 3;
+            if (relocationGuests.some(b => couldUse(b, room, this.blocked, repairs))) return 2;
+            const job = needed.get(room.room);
+            return job && job.arrival <= now + 30 ? 1 : 0;
+        };
         const priority = room => {
             const age = now - (this.dirtySince.get(room.room) ?? now);
-            if (this.inspectionRoom(room.room)) return 1000 + age;
-            if (relocationGuests.some(b => couldUse(b, room, this.blocked, repairs))) return 800 + age;
             if (age >= 200) return 500 + age;
-            return age + (needed.get(room.room) || 0);
+            const job = needed.get(room.room);
+            return age + (job ? 300 + Math.max(0, 120 - (job.arrival - now)) : 0);
         };
-        dirty.sort((a, b) => priority(b) - priority(a));
+        dirty.sort((a, b) => urgency(b) - urgency(a) || priority(b) - priority(a));
         for (const room of dirty) {
             if (this.rooms.filter(r => isTrue(r.cleaner_inside)).length >= 2) break;
             try {
                 await this.clean(room);
+                const job = needed.get(room.room);
+                if (job) this.log(`Preparing room ${room.room} for booking (${job.id})`);
             } catch (error) {
                 this.log(`Cleaning failed for ${room.room}: ${error.message}`);
                 // Recheck cleaner availability next cycle, especially after a timeout.

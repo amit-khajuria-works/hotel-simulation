@@ -355,3 +355,63 @@ test('repeated reports do not restart the clock for a report-only waiting guest'
     assert.equal(bot.getBooking('late').status, 'left');
     assert.equal(api.posts.length, 0);
 });
+
+test('waiting report advances a booked guest when the arrival event is unavailable', async () => {
+    const api = new MockHotel();
+    api.rooms = [room(101, 'single')];
+    api.bookings = [{ booking_id: 'report', status: 'booked', room_type: 'single' }];
+    api.event('booking.created', api.bookings[0]);
+    const bot = new HotelBot(api);
+    await bot.tick();
+    assert.equal(api.posts.length, 0);
+
+    api.time = '07:00';
+    api.bookings = [{ ...api.bookings[0], status: 'waiting' }];
+    const get = api.get.bind(api);
+    api.get = path => {
+        if (path.startsWith('/events')) throw new Error('HTTP 503');
+        return get(path);
+    };
+    await bot.tick();
+    assert.equal(api.rooms[0].occupied_by, 'report');
+    assert.equal(bot.getBooking('report').firstSeenWaiting, 420);
+});
+
+test('last free cleaner prepares a needed family room before an unrelated old single', async () => {
+    const api = new MockHotel();
+    api.time = '10:00';
+    api.rooms = [
+        room(101, 'single', { clean: false, cleaner_inside: true }),
+        room(201, 'single', { clean: false }),
+        room(305, 'family', { clean: false })
+    ];
+    api.bookings = [{ booking_id: 'family', room_type: 'family', status: 'booked', arrival_time: '10:15' }];
+    const bot = new HotelBot(api);
+    bot.dirtySince.set(201, 360); // Vacant and dirty since 06:00.
+    await bot.tick();
+    assert.deepEqual(api.posts.filter(p => p.path === '/clean').map(p => p.body.room), [305]);
+});
+
+test('an assignment accepted before a timeout is reconciled while the next guest still gets a room', async () => {
+    const api = new MockHotel();
+    api.event('guest.arrived', { booking_id: 'a' });
+    api.event('guest.arrived', { booking_id: 'b' });
+    const post = api.post.bind(api);
+    let timedOut = false;
+    api.post = async (path, body) => {
+        const result = await post(path, body);
+        if (path === '/assign' && !timedOut) {
+            timedOut = true;
+            throw new Error('Response timed out');
+        }
+        return result;
+    };
+    const bot = new HotelBot(api);
+    await bot.tick();
+    await bot.tick();
+    for (const id of ['a', 'b']) {
+        assert.equal(bot.getBooking(id).status, 'staying');
+        assert.ok(api.rooms.some(r => r.occupied_by === id));
+        assert.equal(api.posts.filter(p => p.path === '/assign' && p.body.booking_id === id).length, 1);
+    }
+});

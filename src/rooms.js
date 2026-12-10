@@ -35,12 +35,15 @@ function requiredSize(booking) {
     return bookedSize;
 }
 
-function suitable(booking, room, blocked = new Set(), repairs = new Set()) {
+function fitsGuest(booking, room) {
     const minimumSize = requiredSize(booking);
     return Boolean(minimumSize && size[room.type] >= minimumSize &&
-        vacant(room) && isTrue(room.clean) && !isTrue(room.cleaner_inside) &&
-        !blocked.has(room.room) && !repairs.has(room.room) &&
         (!stepFree(booking) || room.floor === 1));
+}
+
+function suitable(booking, room, blocked = new Set(), repairs = new Set()) {
+    return fitsGuest(booking, room) && vacant(room) && isTrue(room.clean) &&
+        !isTrue(room.cleaner_inside) && !blocked.has(room.room) && !repairs.has(room.room);
 }
 
 function roomScore(booking, room, bookings, rooms, now) {
@@ -117,4 +120,4 @@ function chooseRoom(booking, rooms, bookings, blocked, repairs, now) {
     return candidates.sort((a, b) => roomScore(booking, b, bookings, rooms, now) - roomScore(booking, a, bookings, rooms, now))[0];
 }
 
-module.exports = { vacant, guestRoom, suitable, chooseRoom, isTrue };
+module.exports = { vacant, guestRoom, fitsGuest, stepFree, suitable, chooseRoom, isTrue };
