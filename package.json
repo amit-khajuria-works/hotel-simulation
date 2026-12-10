@@ -1,0 +1,11 @@
+{
+  "name": "hotel-automation",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node --env-file=.env src/app.js",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=22" },
+  "dependencies": { "express": "^4.21.2" }
+}
