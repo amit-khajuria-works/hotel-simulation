@@ -443,3 +443,35 @@ test('a replayed arrival cannot reopen a checked-out booking', async () => {
     assert.equal(api.posts.filter(p => p.path === '/assign').length, 1);
     assert.equal(bot.cursor, 3);
 });
+
+test('an ID-only arrival uses booking events and fetches the stale report only once per hour', async () => {
+    const api = new MockHotel();
+    api.time = '12:00';
+    api.bookings = [];
+    api.rooms = [room(201, 'single'), room(103, 'double'), room(305, 'family')];
+    const get = api.get.bind(api);
+    const reportReads = [];
+    api.get = path => {
+        if (path === '/bookings') reportReads.push(api.time);
+        return get(path);
+    };
+    const bot = new HotelBot(api);
+    api.event('booking.created', { booking_id: 'known', room_type: 'single' });
+    api.event('booking.changed', { booking_id: 'known', changes: { room_type: 'double', step_free: true } });
+    await bot.tick();
+
+    api.time = '12:40';
+    bot.lastReportAttempt = 0; // The real-time retry delay has elapsed.
+    api.event('guest.arrived', { booking_id: 'known' });
+    api.event('guest.arrived', { booking_id: 'unknown' });
+    await bot.tick();
+    assert.equal(api.rooms.find(r => r.occupied_by === 'known')?.room, 103);
+    assert.ok(!api.rooms.some(r => r.occupied_by === 'unknown'));
+    assert.deepEqual(reportReads, ['12:00']);
+
+    api.time = '13:00';
+    api.bookings = [{ booking_id: 'unknown', room_type: 'family', status: 'booked' }];
+    await bot.tick();
+    assert.equal(api.rooms.find(r => r.occupied_by === 'unknown')?.room, 305);
+    assert.deepEqual(reportReads, ['12:00', '13:00']);
+});

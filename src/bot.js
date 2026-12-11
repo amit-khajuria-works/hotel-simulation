@@ -112,14 +112,14 @@ class HotelBot {
 
     async refreshBookings() {
         const hour = Math.floor(this.now() / 60);
-        const missing = [...this.bookings.values()].some(b => isWaiting(b) && !b.room_type);
-        if (hour === this.reportHour && !missing) return;
+        if (hour === this.reportHour) return;
         if (this.lastAttemptHour === hour && Date.now() - this.lastReportAttempt < 2000) return;
         this.lastAttemptHour = hour;
         this.lastReportAttempt = Date.now();
         const report = await this.api.get('/bookings');
         const reportBookingIds = new Set();
-        for (const row of list(report, 'bookings')) {
+        const rows = list(report, 'bookings');
+        for (const row of rows) {
             const booking = this.updateBooking(row);
             if (booking) reportBookingIds.add(String(booking.booking_id));
             if (booking && isWaiting(booking) && booking.firstSeenWaiting == null) {
@@ -128,7 +128,8 @@ class HotelBot {
             }
         }
         this.reportBookingIds = reportBookingIds;
-        this.reportHour = Math.floor(this.now() / 60);
+        this.reportHour = hour;
+        this.log(`Booking report: ${rows.length} rows, ${reportBookingIds.size} distinct booking IDs`);
     }
 
     async readEvents() {
@@ -154,9 +155,11 @@ class HotelBot {
         const at = minutes(event.occurred_at) ?? this.now();
         switch (event.type) {
             case 'booking.created':
-            case 'booking.changed':
-                this.updateBooking({ ...data, booking_id: id }, true);
+            case 'booking.changed': {
+                const booking = this.updateBooking({ ...data, booking_id: id }, true);
+                this.log(`${event.type} event=${event.event_id} occurred=${event.occurred_at} booking=${booking?.booking_id ?? 'unknown'} cached room_type=${booking?.room_type ?? 'unknown'}`);
                 break;
+            }
             case 'booking.cancelled':
                 this.updateBooking({ booking_id: id, status: 'cancelled' }, true);
                 break;
