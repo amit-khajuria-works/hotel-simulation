@@ -63,6 +63,7 @@ class HotelBot {
     constructor(api) {
         this.api = api;
         this.cursor = 0;
+        this.seenEvents = new Set();
         this.bookings = new Map();
         this.eventFields = new Map();
         this.rooms = [];
@@ -80,6 +81,7 @@ class HotelBot {
         this.manualBlocks = new Set();
         this.commands = [];
         this.reportHour = null;
+        this.reportBookingIds = null;
         this.finished = false;
         this.running = false;
     }
@@ -96,6 +98,8 @@ class HotelBot {
         const booking = this.bookings.get(key) || { booking_id: fields.booking_id };
         const changed = this.eventFields.get(key) || new Set();
         for (const [field, value] of Object.entries(fields)) {
+            // A partial event cannot establish a room category or veto one from the report.
+            if (field === 'room_type' && (value == null || String(value).trim() === '')) continue;
             // A report can reveal an arrival missed by the event feed.
             const reportedArrival = field === 'status' && String(booking.status).toLowerCase() === 'booked' && isWaiting(fields);
             if (event || !changed.has(field) || reportedArrival) booking[field] = value;
@@ -114,13 +118,16 @@ class HotelBot {
         this.lastAttemptHour = hour;
         this.lastReportAttempt = Date.now();
         const report = await this.api.get('/bookings');
+        const reportBookingIds = new Set();
         for (const row of list(report, 'bookings')) {
             const booking = this.updateBooking(row);
+            if (booking) reportBookingIds.add(String(booking.booking_id));
             if (booking && isWaiting(booking) && booking.firstSeenWaiting == null) {
                 booking.firstSeenWaiting = this.now();
                 if (booking.arrivedAt == null) this.log(`Booking report shows ${booking.booking_id} waiting; planned arrival=${booking.arrival_time ?? "unknown"}`);
             }
         }
+        this.reportBookingIds = reportBookingIds;
         this.reportHour = Math.floor(this.now() / 60);
     }
 
@@ -128,7 +135,12 @@ class HotelBot {
         while (true) {
             const data = await this.api.get(`/events?after=${encodeURIComponent(this.cursor)}`);
             const events = list(data, 'events');
-            for (const event of events) this.handleEvent(event);
+            for (const event of events) {
+                const id = event.event_id;
+                if (id != null && this.seenEvents.has(String(id))) continue;
+                this.handleEvent(event);
+                if (id != null) this.seenEvents.add(String(id));
+            }
             const next = data.next ?? data.data?.next ?? events.at(-1)?.event_id ?? this.cursor;
             if (String(next) === String(this.cursor)) break;
             this.cursor = next;
@@ -271,7 +283,13 @@ class HotelBot {
                 continue;
             }
             if (!booking.room_type) {
-                this.logWaiting(booking, 'booking room type missing; waiting for booking report');
+                let detail = 'no successful booking report yet';
+                if (this.reportBookingIds) {
+                    detail = this.reportBookingIds.has(String(booking.booking_id))
+                        ? 'latest report matched this ID without a room category'
+                        : `no matching ID among ${this.reportBookingIds.size} parsed bookings in latest report`;
+                }
+                this.logWaiting(booking, `booking room type missing; ${detail}`);
                 continue;
             }
             const room = chooseRoom(booking, this.rooms, [...this.bookings.values()], this.blocked, this.repairRooms(), this.now());

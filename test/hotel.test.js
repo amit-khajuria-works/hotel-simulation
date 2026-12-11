@@ -415,3 +415,31 @@ test('an assignment accepted before a timeout is reconciled while the next guest
         assert.equal(api.posts.filter(p => p.path === '/assign' && p.body.booking_id === id).length, 1);
     }
 });
+
+test('an empty category on an arrival lets the report supply the required family room', async () => {
+    const api = new MockHotel();
+    api.bookings = [{ booking_id: 'partial', room_type: 'family', status: 'waiting' }];
+    api.rooms = [room(201, 'single'), room(305, 'family')];
+    api.event('guest.arrived', { booking_id: 'partial', room_type: null });
+    const bot = new HotelBot(api);
+    await bot.tick();
+    assert.equal(api.rooms[1].occupied_by, 'partial');
+    assert.equal(api.rooms[0].occupied_by, null);
+});
+
+test('a replayed arrival cannot reopen a checked-out booking', async () => {
+    const api = new MockHotel();
+    const bot = new HotelBot(api);
+    api.event('guest.arrived', { booking_id: 'a' });
+    await bot.tick();
+    api.event('guest.checked_out', { booking_id: 'a' });
+    api.rooms.find(r => r.occupied_by === 'a').occupied_by = null;
+    await bot.tick();
+    const get = api.get.bind(api);
+    api.get = path => path.startsWith('/events')
+        ? { events: [api.events[0]], next: 3 } : get(path);
+    await bot.tick();
+    assert.equal(bot.getBooking('a').status, 'checked_out');
+    assert.equal(api.posts.filter(p => p.path === '/assign').length, 1);
+    assert.equal(bot.cursor, 3);
+});
