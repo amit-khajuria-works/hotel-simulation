@@ -42,8 +42,6 @@ function isWaiting(booking) {
     return /^(arrived|waiting|awaiting.?room|check.?in.?pending|waiting.?for.?room)$/.test(status);
 }
 
-// Only automate a clear instruction naming rooms to keep empty and clean.
-// Other kinds of notices remain visible for manual handling.
 function inspectionNotice(text, now) {
     text = String(text ?? '');
     const named = text.match(/\brooms?\s+((?:[1-4]0[1-5])(?:\s*(?:,|and|&)\s*(?:[1-4]0[1-5]))*)\s+must\s+be\s+(?:empty|vacant)\s+and\s+clean\s+(?:at|by)\s+(\d{1,2}:\d{2})\b/i);
@@ -295,6 +293,7 @@ class HotelBot {
                 this.logWaiting(booking, `booking room type missing; ${detail}`);
                 continue;
             }
+  
             const room = chooseRoom(booking, this.rooms, [...this.bookings.values()], this.blocked, this.repairRooms(), this.now());
             if (!room) {
                 const candidates = this.rooms.filter(r => fitsGuest(booking, r)).map(r => {
